@@ -25,11 +25,13 @@ class DataError(ValueError):
     pass
 
 
-def validate(df):
+def validate(df, labels=None):
+    labels = labels or {}
+    name = lambda c: labels.get(c, c)
     df = pd.DataFrame(df).copy()
     missing = [c for c in ALL_COLUMNS if c not in df.columns]
     if missing:
-        raise DataError("Missing columns: " + ", ".join(missing))
+        raise DataError("Missing columns: " + ", ".join(name(c) for c in missing))
     df = df[ALL_COLUMNS]
     df["trial"] = df["trial"].astype(str).str.strip()
     df = df[df["trial"].ne("") & df["trial"].ne("nan")].reset_index(drop=True)
@@ -39,7 +41,7 @@ def validate(df):
         raise DataError("Trial names must be unique.")
     for c in NUMERIC_COLUMNS + ["delta_override_ldl"]:
         df[c] = pd.to_numeric(df[c].replace("", np.nan), errors="coerce")
-    bad = [f"{t}: {c}" for c in NUMERIC_COLUMNS for t, v in zip(df["trial"], df[c]) if not np.isfinite(v)]
+    bad = [f"{t}: {name(c)}" for c in NUMERIC_COLUMNS for t, v in zip(df["trial"], df[c]) if not np.isfinite(v)]
     if bad:
         raise DataError("Empty or non-numeric values: " + "; ".join(bad[:8]) + (" …" if len(bad) > 8 else ""))
     problems = []
@@ -51,14 +53,14 @@ def validate(df):
             problems.append(f"{t}: follow-up must be > 0")
         for a, n in (("e_t", "n_t"), ("e_c", "n_c")):
             if not (0 <= r[a] <= r[n] and r[n] > 0):
-                problems.append(f"{t}: events must be between 0 and N")
+                problems.append(f"{t}: {name(a)} must be between 0 and {name(n)}")
         for c in BINARY_COLUMNS:
             if r[c] not in (0, 1):
-                problems.append(f"{t}: {c} must be 0 or 1")
+                problems.append(f"{t}: {name(c)} must be 0 or 1")
         for _, m in MARKERS:
             for c in (f"base_c_{m}", f"{m}_c", f"base_t_{m}", f"{m}_t"):
                 if r[c] <= 0:
-                    problems.append(f"{t}: {c} must be > 0")
+                    problems.append(f"{t}: {name(c)} must be > 0")
     if problems:
         raise DataError("; ".join(problems[:8]) + (" …" if len(problems) > 8 else ""))
     return df
@@ -382,8 +384,8 @@ def data_key(data, n_boot):
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def run_all(df, n_boot=100, progress=None, lasso_cache=None):
-    data = validate(df)
+def run_all(df, n_boot=100, progress=None, lasso_cache=None, labels=None):
+    data = validate(df, labels)
     d = derive(data)
     r1, wins = rock1(d)
     inputs = delta_residual_inputs(d)

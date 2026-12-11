@@ -46,6 +46,8 @@ CSS = """
 #notice-bar > div {border-radius: 0; margin: 0;}
 .gradio-container {padding-bottom: 90px !important;}
 .formula, .formula * {font-size: 14px;}
+:root {--changed-red: #c0392b;}
+.dark {--changed-red: #f04438;}
 """
 
 PIN_NOTICE_JS = """
@@ -78,16 +80,17 @@ PIN_NOTICE_JS = """
 """
 
 COLUMN_LEGEND = """
-**Columns.** `hr`, `ci_low`, `ci_high`: hazard ratio and 95% CI · `followup`: median years ·
-`secondary`, `non_ldlr`, `dose_comparison`: 1 = yes, 0 = no · `ln_baseline_risk`: LASSO covariate ·
-`e_t`/`n_t`, `e_c`/`n_c`: events/patients, treated and control ·
-`base_c_*`, `*_c`, `base_t_*`, `*_t`: baseline and 1 year, control and treated (mg/dL) ·
-`delta_override_ldl`: fixed LDL-C Δ (REVEAL = 11, beta-quantification); leave empty to compute it.
+**Lipids:** mg/dL, at baseline and at 1 year, in the control and treated groups. **HR and 95% CI:** outcome used in
+the analysis. **Follow-up:** median, in years. **Secondary prevention** and **Dose comparison:** 1 = yes, 0 = no.
+**ln baseline risk:** used only in the LASSO.
 """
 
 F_ROCK1 = "% fall = (treated baseline − treated at 1 year) ÷ treated baseline × 100. REVEAL: LDL-C not compared."
 F_DELTA = ("Δ = (control 1 year − control baseline) − (treated 1 year − treated baseline), mg/dL. "
-           "Residual = treated at 1 year, mg/dL. Both enter the models ÷ 10.")
+           "Residual = treated at 1 year, mg/dL. Both enter the models ÷ 10. "
+           "REVEAL: LDL-C Δ fixed at 11 mg/dL (beta-quantification).")
+F_ROCK2 = ("ln HR = b₀ + b₁·(Δ ÷ 10). HR at Δ = 0 = e^b₀: where the line starts; its p tests whether it differs "
+           "from HR 1. REML + Knapp–Hartung. R² = (τ²₀ − τ²) ÷ τ²₀.")
 F_META = ("ln HR = b₀ + b₁·(Δ ÷ 10) [+ b₂·(Residual ÷ 10)]. REML + Knapp–Hartung. "
           "R² = (τ²₀ − τ²) ÷ τ²₀.")
 F_LASSO = ("Weighted LASSO on ln HR: weights 1 ÷ (v + τ²₀), standardized, leave-one-out CV, 1-SE rule; "
@@ -96,6 +99,51 @@ F_ABS = "Events avoided per 100 patient-years = (control risk − treated risk) 
 F_RR = "Treated events per 100 patient-years = e_t ÷ n_t ÷ follow-up × 100, regressed on Residual ÷ 10."
 F_PSD = ("Fall in SD = Δ ÷ SD (Boekholdt 2012). Pooled: ln HR ÷ fall, random effects. "
          "% per SD = (1 − HR^(1 ÷ fall)) × 100.")
+
+DATA_COLUMNS = [
+    ("trial", "Trial"),
+    ("base_c_ldl", "LDL-C control baseline"), ("ldl_c", "LDL-C control 1 year"),
+    ("base_t_ldl", "LDL-C treated baseline"), ("ldl_t", "LDL-C treated 1 year"),
+    ("base_c_nonhdl", "non-HDL-C control baseline"), ("nonhdl_c", "non-HDL-C control 1 year"),
+    ("base_t_nonhdl", "non-HDL-C treated baseline"), ("nonhdl_t", "non-HDL-C treated 1 year"),
+    ("base_c_apob", "apoB control baseline"), ("apob_c", "apoB control 1 year"),
+    ("base_t_apob", "apoB treated baseline"), ("apob_t", "apoB treated 1 year"),
+    ("hr", "HR"), ("ci_low", "HR 95% CI low"), ("ci_high", "HR 95% CI high"),
+    ("followup", "Follow-up (years)"),
+    ("e_t", "Events, treated"), ("n_t", "Patients, treated"),
+    ("e_c", "Events, control"), ("n_c", "Patients, control"),
+    ("secondary", "Secondary prevention"), ("dose_comparison", "Dose comparison"),
+    ("ln_baseline_risk", "ln baseline risk"),
+]
+HIDDEN_COLUMNS = ["non_ldlr", "delta_override_ldl"]
+TO_DISPLAY = dict(DATA_COLUMNS)
+TO_INTERNAL = {d: i for i, d in DATA_COLUMNS}
+LABELS = TO_DISPLAY | {"non_ldlr": "Non-LDLR drug", "delta_override_ldl": "LDL-C Δ override"}
+MARKER_ORDER = ["LDL-C", "non-HDL-C", "apoB"]
+ROCK1_ORDER = MARKER_ORDER
+ROCK1_COLUMNS = ["Trial"] + [f"{n} fall (%)" for n in ROCK1_ORDER] + ["Falls least"]
+
+
+def to_display(df):
+    return pd.DataFrame(df)[[i for i, _ in DATA_COLUMNS]].rename(columns=TO_DISPLAY)
+
+
+def hidden_of(df):
+    return pd.DataFrame(df)[["trial"] + HIDDEN_COLUMNS].copy()
+
+
+def to_internal(display_df, hidden):
+    d = pd.DataFrame(display_df).copy()
+    missing = [c for c in TO_INTERNAL if c not in d.columns]
+    if missing:
+        raise A.DataError("Missing columns: " + ", ".join(missing))
+    d = d[list(TO_INTERNAL)].rename(columns=TO_INTERNAL)
+    d["trial"] = d["trial"].astype(str).str.strip()
+    h = pd.DataFrame(hidden).copy() if hidden is not None else pd.DataFrame(columns=["trial"] + HIDDEN_COLUMNS)
+    h["trial"] = h["trial"].astype(str).str.strip()
+    d = d.merge(h.drop_duplicates("trial"), on="trial", how="left")
+    d["non_ldlr"] = pd.to_numeric(d["non_ldlr"], errors="coerce").fillna(0)
+    return d[A.ALL_COLUMNS]
 
 
 def load_original():
@@ -221,12 +269,36 @@ def fmt_p(df, cols):
     return out
 
 
+CHANGED_CSS = "color: var(--changed-red); font-weight: 700;"
+
+
+def mark_changes(new, old):
+    if old is None or new.shape != old.shape or list(new.columns) != list(old.columns):
+        return new, 0
+    mask = new.astype(str).to_numpy() != old.astype(str).to_numpy()
+    if not mask.any():
+        return new, 0
+    out = new.astype(str).copy()
+    vals = out.to_numpy()
+    vals[mask] = [f'<span style="{CHANGED_CSS}">{v}</span>' for v in vals[mask]]
+    return pd.DataFrame(vals, index=new.index, columns=new.columns), int(mask.sum())
+
+
+def change_note(n_changed, old_n, new_n):
+    if old_n == new_n:
+        return ""
+    if n_changed == 0:
+        return f"<p>No values changed when LASSO bootstraps went from {old_n} to {new_n}.</p>"
+    return (f'<p>Values in <b style="color: var(--changed-red);">bold red</b> changed when LASSO bootstraps '
+            f"went from {old_n} to {new_n}.</p>")
+
+
 def rock1_figure(res):
     t = res["rock1"]
     fig, ax = plt.subplots(figsize=(9, 0.42 * len(t) + 1.4))
     y = np.arange(len(t))
     h = 0.26
-    for i, (n, _) in enumerate(A.MARKERS):
+    for i, n in enumerate(ROCK1_ORDER):
         vals = t[f"{n} fall (%)"].values.astype(float).copy()
         if n == "LDL-C":
             vals[t["Trial"].str.upper().str.startswith("REVEAL").values] = np.nan
@@ -273,19 +345,62 @@ def rock2_figure(res, marker, delta_mg=None):
     return fig
 
 
+def by_marker(df):
+    if "Marker" not in df.columns:
+        return df
+    key = df["Marker"].map({m: i for i, m in enumerate(MARKER_ORDER)})
+    return df.assign(_order=key).sort_values("_order", kind="stable").drop(columns="_order").reset_index(drop=True)
+
+
+def inputs_ordered(res):
+    cols = ["Trial", "HR"] + [f"Δ {m}" for m in MARKER_ORDER] + [f"Residual {m}" for m in MARKER_ORDER]
+    return res["inputs"][cols]
+
+
+def rock2_numeric(res):
+    rel = res["relative"]
+    rows = []
+    for m in MARKER_ORDER:
+        f = res["fits"][m]["delta"]
+        r2 = rel[(rel["Marker"] == m) & (rel["Model"] == "Δ alone")]["R² (%)"].iloc[0]
+        rows.append({"Marker": m, "HR per 10 mg/dL": np.exp(f["b"][1]), "CI low": np.exp(f["ci_low"][1]),
+                     "CI high": np.exp(f["ci_high"][1]), "p": f["p"][1], "HR at Δ = 0": np.exp(f["b"][0]),
+                     "CI low (Δ = 0)": np.exp(f["ci_low"][0]), "CI high (Δ = 0)": np.exp(f["ci_high"][0]),
+                     "p (Δ = 0)": f["p"][0], "R² (%)": r2})
+    return pd.DataFrame(rows)
+
+
+def rock2_table(res):
+    t = rock2_numeric(res)
+    p = lambda x: "<0.001" if x < 0.001 else f"{x:.3f}"
+    return pd.DataFrame({
+        "Marker": t["Marker"],
+        "HR per 10 mg/dL": t["HR per 10 mg/dL"].map(lambda x: f"{x:.3f}"),
+        "95% CI": [f"{a:.3f}–{b:.3f}" for a, b in zip(t["CI low"], t["CI high"])],
+        "p": t["p"].map(p),
+        "HR at Δ = 0": t["HR at Δ = 0"].map(lambda x: f"{x:.3f}"),
+        "95% CI (Δ = 0)": [f"{a:.3f}–{b:.3f}" for a, b in zip(t["CI low (Δ = 0)"], t["CI high (Δ = 0)"])],
+        "p (Δ = 0)": t["p (Δ = 0)"].map(p),
+        "R² (%)": t["R² (%)"].map(lambda x: f"{x:.0f}"),
+    })
+
+
 def tables(res):
-    r1 = fmt(res["rock1"], {"apoB fall (%)": 1, "LDL-C fall (%)": 1, "non-HDL-C fall (%)": 1})
+    r1 = fmt(res["rock1"][ROCK1_COLUMNS], {"apoB fall (%)": 1, "LDL-C fall (%)": 1, "non-HDL-C fall (%)": 1})
     reveal = r1["Trial"].str.upper().str.startswith("REVEAL")
     r1.loc[reveal, "LDL-C fall (%)"] = "N/A"
-    inputs = fmt(res["inputs"], {c: 1 for c in res["inputs"].columns if c not in ("Trial",)} | {"HR": 3})
-    rel = fmt_p(fmt(res["relative"], {"HR per 10 mg/dL": 3, "R² (%)": 0}), ["p"])
-    delta_only = rel[rel["Model"] == "Δ alone"].drop(columns=["Model", "Term"])
-    l2 = fmt(res["lasso_dr"], {"Coefficient at 1-SE": 4, "Kept in bootstraps (%)": 0, "Of those, negative (%)": 0})
-    l7 = fmt(res["lasso_7"], {"Coefficient at 1-SE": 4, "Kept in bootstraps (%)": 0, "Of those, negative (%)": 0})
-    ab = fmt_p(fmt(res["absolute"], {"Events avoided /100 pt-yr per 10 mg/dL": 3, "R² (%)": 0}), ["p"])
-    rr = fmt_p(fmt(res["residual_risk"], {"Residual slope (%/yr per 10 mg/dL)": 2, "Secondary prevention (%/yr)": 2,
+    inputs = inputs_ordered(res)
+    inputs = fmt(inputs, {c: 1 for c in inputs.columns if c not in ("Trial",)} | {"HR": 3})
+    rel = fmt_p(fmt(by_marker(res["relative"]), {"HR per 10 mg/dL": 3, "R² (%)": 0}), ["p"])
+    delta_only = rock2_table(res)
+    l2 = fmt(by_marker(res["lasso_dr"]), {"Coefficient at 1-SE": 4, "Kept in bootstraps (%)": 0,
+                                         "Of those, negative (%)": 0})
+    l7 = fmt(by_marker(res["lasso_7"]), {"Coefficient at 1-SE": 4, "Kept in bootstraps (%)": 0,
+                                        "Of those, negative (%)": 0})
+    ab = fmt_p(fmt(by_marker(res["absolute"]), {"Events avoided /100 pt-yr per 10 mg/dL": 3, "R² (%)": 0}), ["p"])
+    rr = fmt_p(fmt(by_marker(res["residual_risk"]), {"Residual slope (%/yr per 10 mg/dL)": 2, "Secondary prevention (%/yr)": 2,
                                           "R² (%)": 0, "I² (%)": 1}), ["p (Residual)", "p (secondary)"])
-    psd = fmt(res["percent_sd"], {"SD (mg/dL)": 0, "Pooled % lower risk per 1 SD": 1, "Meta-regression % per 1 SD": 1})
+    psd = fmt(by_marker(res["percent_sd"]), {"SD (mg/dL)": 0, "Pooled % lower risk per 1 SD": 1, "Meta-regression % per 1 SD": 1})
     wins = res["rock1_wins"]
     k = len(res["rock1"])
     rock1_md = f"### apoB falls least in **{wins} of {k}** trials"
@@ -295,21 +410,22 @@ def tables(res):
 def excel_file(res, label):
     path = Path(tempfile.gettempdir()) / f"Results_{re.sub(r'[^A-Za-z0-9]+', '_', label)[:40]}.xlsx"
     with pd.ExcelWriter(path) as xw:
-        res["data"].to_excel(xw, sheet_name="Data", index=False)
-        res["rock1"].to_excel(xw, sheet_name="Rock 1", index=False)
-        res["inputs"].to_excel(xw, sheet_name="Delta and Residual", index=False)
-        res["relative"].to_excel(xw, sheet_name="Meta-regression", index=False)
-        res["lasso_dr"].to_excel(xw, sheet_name="LASSO Delta+Residual", index=False)
-        res["lasso_7"].to_excel(xw, sheet_name="LASSO 7 candidates", index=False)
-        res["absolute"].to_excel(xw, sheet_name="Absolute benefit", index=False)
-        res["residual_risk"].to_excel(xw, sheet_name="Residual risk", index=False)
-        res["percent_sd"].to_excel(xw, sheet_name="Percent per SD", index=False)
+        to_display(res["data"]).to_excel(xw, sheet_name="Data", index=False)
+        res["rock1"][ROCK1_COLUMNS].to_excel(xw, sheet_name="Rock 1", index=False)
+        rock2_numeric(res).to_excel(xw, sheet_name="Rock 2", index=False)
+        inputs_ordered(res).to_excel(xw, sheet_name="Delta and Residual", index=False)
+        by_marker(res["relative"]).to_excel(xw, sheet_name="Meta-regression", index=False)
+        by_marker(res["lasso_dr"]).to_excel(xw, sheet_name="LASSO Delta+Residual", index=False)
+        by_marker(res["lasso_7"]).to_excel(xw, sheet_name="LASSO 7 candidates", index=False)
+        by_marker(res["absolute"]).to_excel(xw, sheet_name="Absolute benefit", index=False)
+        by_marker(res["residual_risk"]).to_excel(xw, sheet_name="Residual risk", index=False)
+        by_marker(res["percent_sd"]).to_excel(xw, sheet_name="Percent per SD", index=False)
     return str(path)
 
 
 def compute(df, n_boot, progress=None):
     with LOCK:
-        res = A.run_all(df, n_boot=int(n_boot), progress=progress, lasso_cache=LASSO_CACHE)
+        res = A.run_all(df, n_boot=int(n_boot), progress=progress, lasso_cache=LASSO_CACHE, labels=LABELS)
         save_cache(LASSO_CACHE)
     return res
 
@@ -321,11 +437,12 @@ def status_text(label, res):
 
 
 def render(res, label, marker, delta_mg, calc=(160, 80, 30)):
+    res = dict(res, label=label)
     t = tables(res)
     return (
         res, status_text(label, res), t[9], t[0], rock1_figure(res), t[3],
         rock2_figure(res, marker, delta_mg), prediction_md(res, marker, delta_mg), t[1], t[2], t[4], t[5],
-        t[6], t[7], t[8], excel_file(res, label), calculator(res, marker, *calc),
+        t[6], t[7], t[8], excel_file(res, label), calculator(res, marker, *calc), "",
     )
 
 
@@ -365,29 +482,30 @@ def on_start():
     return render(ORIGINAL_RESULTS, ORIGINAL, "apoB", 30) + (gr.update(choices=version_names(), value=ORIGINAL),)
 
 
-def on_update(df, version, n_boot, marker, delta_mg, base_a, base_b, pct, progress=gr.Progress()):
+def on_update(df, hidden, version, n_boot, marker, delta_mg, base_a, base_b, pct, progress=gr.Progress()):
     try:
         progress(0, desc="Meta-regressions")
-        res = compute(df, n_boot, progress=lambda f: progress(f, desc="LASSO bootstraps"))
-        label = version if (version and same_data(df, read_version(version))) else f"{version or ORIGINAL} (unsaved edits)"
+        data = to_internal(df, hidden)
+        res = compute(data, n_boot, progress=lambda f: progress(f, desc="LASSO bootstraps"))
+        label = version if (version and same_data(data, read_version(version))) else f"{version or ORIGINAL} (unsaved edits)"
         out = render(res, label, marker, delta_mg, (base_a, base_b, pct))
         return out + ("Tables updated.",)
     except A.DataError as e:
         gr.Warning(str(e))
-        return tuple(gr.update() for _ in range(17)) + (f"**Not updated.** {e}",)
+        return tuple(gr.update() for _ in range(18)) + (f"**Not updated.** {e}",)
     except Exception:
         gr.Warning(print_safe_error)
-        return tuple(gr.update() for _ in range(17)) + (f"**Not updated.** {print_safe_error}",)
+        return tuple(gr.update() for _ in range(18)) + (f"**Not updated.** {print_safe_error}",)
 
 
-def on_save(df, name, current):
+def on_save(df, hidden, name, current):
     name = clean_name(name)
     problem = check_name(name)
     if problem:
         gr.Warning(problem)
         return gr.update(), f"**Not saved.** {problem}"
     try:
-        data = A.validate(df)
+        data = A.validate(to_internal(df, hidden), LABELS)
     except A.DataError as e:
         gr.Warning(str(e))
         return gr.update(), f"**Not saved.** {e}"
@@ -434,10 +552,42 @@ def on_load(version):
     try:
         df = read_version(version)
         name = "" if version == ORIGINAL else version
-        return df, name, f"Loaded **{version}**. Edit the table, then **Save** (with a name) or **Update**."
+        return (to_display(df), hidden_of(df), name,
+                f"Loaded **{version}**. Edit the table, then **Save** (with a name) or **Update**.")
     except Exception as e:
         gr.Warning(str(e))
-        return gr.update(), gr.update(), f"**Could not load.** {e}"
+        return gr.update(), gr.update(), gr.update(), f"**Could not load.** {e}"
+
+
+def on_lasso(res, n_boot, progress=gr.Progress()):
+    if res is None:
+        return tuple(gr.update() for _ in range(6))
+    try:
+        n_boot = int(n_boot)
+        old_n = res["n_boot"]
+        if n_boot == old_n:
+            return tuple(gr.update() for _ in range(6))
+        old = tables(res)
+        with LOCK:
+            key = A.data_key(res["data"], n_boot)
+            if key in LASSO_CACHE:
+                l2, l7 = LASSO_CACHE[key]
+            else:
+                progress(0, desc="LASSO bootstraps")
+                l2, l7 = A.lasso_tables(res["derived"], n_boot=n_boot,
+                                        progress=lambda f: progress(f, desc="LASSO bootstraps"))
+                LASSO_CACHE[key] = (l2, l7)
+                save_cache(LASSO_CACHE)
+        res = dict(res, lasso_dr=l2, lasso_7=l7, n_boot=n_boot, key=key)
+        t = tables(res)
+        new2, c2 = mark_changes(t[4], old[4])
+        new7, c7 = mark_changes(t[5], old[5])
+        label = res.get("label", ORIGINAL)
+        return (res, new2, new7, status_text(label, res), excel_file(res, label),
+                change_note(c2 + c7, old_n, n_boot))
+    except Exception:
+        gr.Warning(print_safe_error)
+        return tuple(gr.update() for _ in range(6))
 
 
 def on_marker(res, marker, delta_mg):
@@ -452,6 +602,7 @@ def formula(text):
 
 with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
     state = gr.State()
+    hidden_state = gr.State(hidden_of(load_original()))
     gr.HTML(NOTICE)
     gr.Markdown("# apoB, LDL-C and non-HDL-C in 14 trials")
     status = gr.Markdown()
@@ -460,11 +611,9 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             with gr.Row():
                 version_dd = gr.Dropdown(choices=[ORIGINAL], value=ORIGINAL, label="Version", scale=3)
                 load_btn = gr.Button("Load version", scale=1)
-            data_df = gr.Dataframe(value=load_original(), interactive=True, wrap=False, max_height=520,
-                                   label="Baseline and 1-year data (editable)")
-            with gr.Row():
-                name_tb = gr.Textbox(label="Version name", placeholder="Type a name to save these data", scale=3)
-                boot_dd = gr.Dropdown(choices=BOOT_CHOICES, value=DEFAULT_BOOT, label="LASSO bootstraps", scale=1)
+            data_df = gr.Dataframe(value=to_display(load_original()), interactive=True, wrap=False, max_height=520,
+                                   label="Trial data (editable)")
+            name_tb = gr.Textbox(label="Version name", placeholder="Type a name to save these data")
             with gr.Row():
                 save_btn = gr.Button("Save", variant="primary")
                 update_btn = gr.Button("Update", variant="secondary")
@@ -479,9 +628,9 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             formula(F_ROCK1)
         with gr.Tab("Rock 2"):
             delta_only_tbl = gr.Dataframe(interactive=False, label="Meta-regression of ln HR on Δ (per 10 mg/dL)")
-            formula(F_META)
+            formula(F_ROCK2)
             with gr.Row():
-                marker_rb = gr.Radio([n for n, _ in A.MARKERS], value="apoB", label="Marker")
+                marker_rb = gr.Radio(MARKER_ORDER, value="apoB", label="Marker")
                 delta_sl = gr.Slider(0, 100, value=30, step=1, label="Δ (mg/dL)")
             pred_md = gr.Markdown()
             rock2_plot = gr.Plot(label="ln HR vs Δ")
@@ -498,8 +647,15 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             formula(F_DELTA)
             rel_tbl = gr.Dataframe(interactive=False, label="Δ alone, Residual alone and together (relative benefit)")
             formula(F_META)
-            lasso2_tbl = gr.Dataframe(interactive=False, label="LASSO: Δ and Residual")
-            lasso7_tbl = gr.Dataframe(interactive=False, label="LASSO: 7 candidates")
+            with gr.Row():
+                with gr.Column(scale=1, min_width=240):
+                    boot_dd = gr.Dropdown(choices=BOOT_CHOICES, value=DEFAULT_BOOT, label="LASSO bootstraps",
+                                          info="Changes only the two LASSO tables below.")
+                with gr.Column(scale=3):
+                    pass
+            lasso_note = gr.HTML("", elem_id="lasso-note")
+            lasso2_tbl = gr.Dataframe(interactive=False, label="LASSO: Δ and Residual", datatype="html")
+            lasso7_tbl = gr.Dataframe(interactive=False, label="LASSO: 7 candidates", datatype="html")
             formula(F_LASSO)
         with gr.Tab("Other tables"):
             abs_tbl = gr.Dataframe(interactive=False, label="Absolute benefit per year")
@@ -511,15 +667,18 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
     gr.HTML(NOTICE, elem_id="notice-bar")
 
     outputs = [state, status, rock1_md, rock1_tbl, rock1_plot, delta_only_tbl, rock2_plot, pred_md, inputs_tbl,
-               rel_tbl, lasso2_tbl, lasso7_tbl, abs_tbl, rr_tbl, psd_tbl, results_file, calc_tbl]
+               rel_tbl, lasso2_tbl, lasso7_tbl, abs_tbl, rr_tbl, psd_tbl, results_file, calc_tbl, lasso_note]
 
     demo.load(on_start, None, outputs + [version_dd])
-    update_btn.click(on_update, [data_df, version_dd, boot_dd, marker_rb, delta_sl, base_a, base_b, pct_sl],
+    update_btn.click(on_update, [data_df, hidden_state, version_dd, boot_dd, marker_rb, delta_sl, base_a, base_b,
+                                 pct_sl],
                      outputs + [msg],
-                     concurrency_limit=1)
-    save_btn.click(on_save, [data_df, name_tb, version_dd], [version_dd, msg])
+                     concurrency_limit=1, concurrency_id="compute")
+    boot_dd.input(on_lasso, [state, boot_dd], [state, lasso2_tbl, lasso7_tbl, status, results_file, lasso_note],
+                  concurrency_limit=1, concurrency_id="compute")
+    save_btn.click(on_save, [data_df, hidden_state, name_tb, version_dd], [version_dd, msg])
     rename_btn.click(on_rename, [name_tb, version_dd], [version_dd, msg])
-    load_btn.click(on_load, [version_dd], [data_df, name_tb, msg])
+    load_btn.click(on_load, [version_dd], [data_df, hidden_state, name_tb, msg])
     marker_rb.change(on_marker, [state, marker_rb, delta_sl], [rock2_plot, pred_md])
     delta_sl.release(on_marker, [state, marker_rb, delta_sl], [rock2_plot, pred_md])
     calc_inputs = [state, marker_rb, base_a, base_b, pct_sl]
