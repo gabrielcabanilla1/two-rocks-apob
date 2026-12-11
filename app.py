@@ -89,7 +89,7 @@ COLUMN_LEGEND_2 = """
 remnant are not in the table). Remnant (VLDL-C) = non-HDL-C − LDL-C. Not used in the calculations.
 **Lipid visit:** when the 1-year values were measured. **Time inputs**, used only in the Time tab: year = midpoint of the
 randomization window; background statin = share of patients on a statin at baseline (0 to 1); baseline TG for Time =
-mean of the two arms on the log scale (FOURIER: Circulation 2020, Table 1).
+mean of the two arms, entered in the model as its log (FOURIER: Circulation 2020, Table 1).
 """
 
 F_ROCK1 = "% fall = (treated baseline − treated at 1 year) ÷ treated baseline × 100. REVEAL: LDL-C not compared."
@@ -207,12 +207,24 @@ def save_cache(cache):
 
 def sync_down():
     if not (DATA_REPO and HF_TOKEN):
+        print("Data: DATA_REPO or HF_TOKEN not set; using the files already in the data folder.", flush=True)
         return
     try:
         from huggingface_hub import snapshot_download
         snapshot_download(DATA_REPO, repo_type="dataset", local_dir=str(DATA_DIR), token=HF_TOKEN)
-    except Exception:
-        pass
+        print("Data: downloaded from the dataset.", flush=True)
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        print(f"Data: could not download from the dataset ({type(e).__name__}"
+              f"{f', HTTP {status}' if status else ''}); using the files already in the data folder.", flush=True)
+
+
+def check_original(df):
+    """Say in the logs when the Original data file is an older one without the Time inputs."""
+    cols = [c for c in A.TIME_COLUMNS if c not in df.columns or df[c].isna().all()]
+    if cols:
+        print("Data: the original data file has no " + ", ".join(cols) + ". Upload the current "
+              "original_14_trials.csv to the dataset, then restart the Space.", flush=True)
 
 
 def sync_up():
@@ -260,9 +272,11 @@ def read_version(name):
     except Exception:
         raise A.DataError(f"The file for version “{name}” could not be read.")
     missing = [c for c in A.ALL_COLUMNS if c not in df.columns]
-    if missing:
-        orig = load_original()[["trial"] + missing]
-        df = df.merge(orig, on="trial", how="left")
+    # A version saved while the Original lacked the Time and other-lipid columns has them empty: take them from the Original.
+    empty = [c for c in A.TIME_COLUMNS + A.OTHER_COLUMNS + A.INFO_COLUMNS if c in df.columns and df[c].isna().all()]
+    if missing or empty:
+        orig = load_original().reindex(columns=["trial"] + missing + empty)
+        df = df.drop(columns=empty).merge(orig, on="trial", how="left")
     return df
 
 
@@ -596,6 +610,7 @@ print_safe_error = "Something went wrong. Please check the data and try again."
 
 sync_down()
 LASSO_CACHE = load_cache()
+check_original(load_original())
 ORIGINAL_RESULTS = compute(load_original(), DEFAULT_BOOT)
 
 
