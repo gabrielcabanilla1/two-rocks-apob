@@ -16,8 +16,17 @@ NUMERIC_COLUMNS = [
     "base_c_apob", "apob_c", "base_t_apob", "apob_t",
     "base_c_ldl", "ldl_c", "base_t_ldl", "ldl_t",
     "base_c_nonhdl", "nonhdl_c", "base_t_nonhdl", "nonhdl_t",
+    "year", "tg", "statin_bg", "v_apoB_nonHDL", "v_apoB_LDL", "v_LDL_nonHDL",
 ]
-ALL_COLUMNS = ["trial"] + NUMERIC_COLUMNS + ["delta_override_ldl"]
+OTHER_LIPIDS = [("tc", "TC"), ("hdl", "HDL-C"), ("trig", "TG"), ("rem", "Remnant (VLDL-C)")]
+OTHER_COLUMNS = [c for k, _ in OTHER_LIPIDS for c in (f"base_c_{k}", f"{k}_c", f"base_t_{k}", f"{k}_t")]
+INFO_COLUMNS = ["lipid_visit", "statistic"]
+ALL_COLUMNS = ["trial"] + NUMERIC_COLUMNS + ["delta_override_ldl"] + OTHER_COLUMNS + INFO_COLUMNS
+TIME_COLUMNS = ["year", "tg", "statin_bg", "v_apoB_nonHDL", "v_apoB_LDL", "v_LDL_nonHDL"]
+STATIN_PLACEBO = ["4S", "LIPID", "AFCAPS/TexCAPS", "JUPITER", "SPARCL", "CARDS", "HPS"]
+RATIOS = [("apoB / non-HDL-C", "apoB_nonHDL", "apob", "nonhdl"),
+          ("apoB / LDL-C", "apoB_LDL", "apob", "ldl"),
+          ("LDL-C / non-HDL-C", "LDL_nonHDL", "ldl", "nonhdl")]
 BINARY_COLUMNS = ["secondary", "non_ldlr", "dose_comparison"]
 
 
@@ -29,19 +38,23 @@ def validate(df, labels=None):
     labels = labels or {}
     name = lambda c: labels.get(c, c)
     df = pd.DataFrame(df).copy()
-    missing = [c for c in ALL_COLUMNS if c not in df.columns]
+    optional = set(TIME_COLUMNS) | set(OTHER_COLUMNS) | set(INFO_COLUMNS)
+    missing = [c for c in ALL_COLUMNS if c not in df.columns and c not in optional]
     if missing:
         raise DataError("Missing columns: " + ", ".join(name(c) for c in missing))
-    df = df[ALL_COLUMNS]
+    df = df.reindex(columns=ALL_COLUMNS)
     df["trial"] = df["trial"].astype(str).str.strip()
     df = df[df["trial"].ne("") & df["trial"].ne("nan")].reset_index(drop=True)
     if len(df) < 5:
         raise DataError("At least 5 trials are needed.")
     if df["trial"].duplicated().any():
         raise DataError("Trial names must be unique.")
-    for c in NUMERIC_COLUMNS + ["delta_override_ldl"]:
+    for c in NUMERIC_COLUMNS + ["delta_override_ldl"] + OTHER_COLUMNS:
         df[c] = pd.to_numeric(df[c].replace("", np.nan), errors="coerce")
-    bad = [f"{t}: {name(c)}" for c in NUMERIC_COLUMNS for t, v in zip(df["trial"], df[c]) if not np.isfinite(v)]
+    for c in INFO_COLUMNS:
+        df[c] = df[c].where(df[c].notna(), "").astype(str)
+    core = [c for c in NUMERIC_COLUMNS if c not in TIME_COLUMNS]
+    bad = [f"{t}: {name(c)}" for c in core for t, v in zip(df["trial"], df[c]) if not np.isfinite(v)]
     if bad:
         raise DataError("Empty or non-numeric values: " + "; ".join(bad[:8]) + (" …" if len(bad) > 8 else ""))
     problems = []
@@ -49,6 +62,15 @@ def validate(df, labels=None):
         t = r["trial"]
         if not (0 < r["ci_low"] <= r["hr"] <= r["ci_high"]):
             problems.append(f"{t}: needs 0 < CI low ≤ HR ≤ CI high")
+        if np.isfinite(r["year"]) and not (1900 < r["year"] < 2100):
+            problems.append(f"{t}: {name('year')} must be a year")
+        if np.isfinite(r["tg"]) and r["tg"] <= 0:
+            problems.append(f"{t}: {name('tg')} must be > 0")
+        if np.isfinite(r["statin_bg"]) and not (0 <= r["statin_bg"] <= 1):
+            problems.append(f"{t}: {name('statin_bg')} must be between 0 and 1")
+        for c in ("v_apoB_nonHDL", "v_apoB_LDL", "v_LDL_nonHDL"):
+            if np.isfinite(r[c]) and r[c] <= 0:
+                problems.append(f"{t}: {name(c)} must be > 0")
         if r["followup"] <= 0:
             problems.append(f"{t}: follow-up must be > 0")
         for a, n in (("e_t", "n_t"), ("e_c", "n_c")):
@@ -61,6 +83,9 @@ def validate(df, labels=None):
             for c in (f"base_c_{m}", f"{m}_c", f"base_t_{m}", f"{m}_t"):
                 if r[c] <= 0:
                     problems.append(f"{t}: {name(c)} must be > 0")
+        for c in OTHER_COLUMNS:
+            if np.isfinite(r[c]) and r[c] <= 0:
+                problems.append(f"{t}: {name(c)} must be > 0 (or empty)")
     if problems:
         raise DataError("; ".join(problems[:8]) + (" …" if len(problems) > 8 else ""))
     return df
@@ -286,6 +311,7 @@ def _path(X, y, w, lams):
     a = alphas[::-1]
     C = coefs[:, ::-1]
     Bs = np.column_stack([np.interp(lams, a, C[j]) for j in range(Xt.shape[1])])
+    Bs[np.abs(Bs) < 1e-10] = 0.0
     B = Bs / sd
     A = ybar - Bs @ xbar - B @ mu
     return A, B
@@ -308,11 +334,91 @@ def lasso_1se(X, y, w, nlam=100):
     ok = np.where(cvm <= cvm[imin] + cvsd[imin])[0]
     i1se = int(ok.min())
     A, B = _path(X, y, w, lams)
-    order = []
+    entry = []
     for j in range(X.shape[1]):
         nz = np.where(B[:, j] != 0)[0]
-        order.append(int(nz.min()) if len(nz) else len(lams))
-    return B[i1se], order, lams[i1se]
+        entry.append(lams[int(nz.min())] if len(nz) else 0.0)
+    return B[i1se], entry, lams[i1se]
+
+
+def coef_at_lambda(X, y, w, lam, nlam=100):
+    Xs, _, _ = _standardize(X, w)
+    lams = _lambda_path(Xs, y, w, nlam)
+    _, B = _path(X, y, w, lams)
+    s = min(max(lam, lams[-1]), lams[0])
+    k = len(lams)
+    frac = (lams[0] - lams) / (lams[0] - lams[-1])
+    sfrac = (lams[0] - s) / (lams[0] - lams[-1])
+    coord = np.interp(sfrac, frac, np.arange(k))
+    left, right = int(np.floor(coord)), int(np.ceil(coord))
+    if left == right:
+        return B[left]
+    t = (sfrac - frac[right]) / (frac[left] - frac[right])
+    return t * B[left] + (1 - t) * B[right]
+
+
+class RRandom:
+    """R's default generator (Mersenne-Twister, set.seed) and sample(n, replace = TRUE) with
+    sample.kind = "Rejection", so that the bootstrap draws the same resamples as the R analysis."""
+
+    N, M = 624, 397
+
+    def __init__(self, seed):
+        s = seed & 0xFFFFFFFF
+        for _ in range(50):
+            s = (69069 * s + 1) & 0xFFFFFFFF
+        state = []
+        for _ in range(625):
+            s = (69069 * s + 1) & 0xFFFFFFFF
+            state.append(s)
+        self.mt = state[1:]
+        self.mti = 624
+
+    def _genrand(self):
+        N, M, mt = self.N, self.M, self.mt
+        if self.mti >= N:
+            for kk in range(N - M):
+                yv = (mt[kk] & 0x80000000) | (mt[kk + 1] & 0x7FFFFFFF)
+                mt[kk] = mt[kk + M] ^ (yv >> 1) ^ (0x9908B0DF if yv & 1 else 0)
+            for kk in range(N - M, N - 1):
+                yv = (mt[kk] & 0x80000000) | (mt[kk + 1] & 0x7FFFFFFF)
+                mt[kk] = mt[kk + (M - N)] ^ (yv >> 1) ^ (0x9908B0DF if yv & 1 else 0)
+            yv = (mt[N - 1] & 0x80000000) | (mt[0] & 0x7FFFFFFF)
+            mt[N - 1] = mt[M - 1] ^ (yv >> 1) ^ (0x9908B0DF if yv & 1 else 0)
+            self.mti = 0
+        yv = mt[self.mti]
+        self.mti += 1
+        yv ^= yv >> 11
+        yv ^= (yv << 7) & 0x9D2C5680
+        yv ^= (yv << 15) & 0xEFC60000
+        yv ^= yv >> 18
+        return (yv & 0xFFFFFFFF) * 2.3283064365386963e-10
+
+    def unif(self):
+        u = self._genrand()
+        if u <= 0.0:
+            return 0.5 * 2.328306437080797e-10
+        if 1.0 - u <= 0.0:
+            return 1.0 - 0.5 * 2.328306437080797e-10
+        return u
+
+    def _rbits(self, bits):
+        v, n = 0, 0
+        while n <= bits:
+            v = 65536 * v + int(np.floor(self.unif() * 65536))
+            n += 16
+        return v & ((1 << bits) - 1)
+
+    def sample_replace(self, n):
+        bits = int(np.ceil(np.log2(n))) if n > 1 else 0
+        out = []
+        for _ in range(n):
+            while True:
+                dv = self._rbits(bits) if bits > 0 else 0
+                if dv < n:
+                    out.append(dv)
+                    break
+        return np.array(out)
 
 
 def lasso(d, marker, candidates, n_boot=200, seed=2026, progress=None):
@@ -327,25 +433,24 @@ def lasso(d, marker, candidates, n_boot=200, seed=2026, progress=None):
     v = d["vi"].values
     tau2_0 = rma(y, v, np.ones((len(y), 1)), ["intercept"])["tau2"]
     w = 1.0 / (v + tau2_0)
-    beta, order, _ = lasso_1se(X, y, w)
-    rng = np.random.default_rng(seed)
+    beta, entry_lam, lam_1se = lasso_1se(X, y, w)
+    rng = RRandom(seed)
     keep = np.zeros(len(candidates))
     sign_neg = np.zeros(len(candidates))
     done = 0
     for b in range(n_boot):
-        idx = rng.integers(0, len(y), len(y))
-        bb, _, _ = lasso_1se(X[idx], y[idx], w[idx])
+        idx = rng.sample_replace(len(y))
+        bb = coef_at_lambda(X[idx], y[idx], w[idx], lam_1se)
         keep += bb != 0
         sign_neg += bb < 0
         done += 1
         if progress is not None and b % 20 == 0:
             progress((b + 1) / n_boot)
-    rank = np.argsort(order, kind="stable")
-    entry = np.empty(len(candidates), int)
-    entry[rank] = np.arange(1, len(candidates) + 1)
+    lam_arr = np.array(entry_lam)
+    entry = [int(1 + np.sum(lam_arr > l)) if l > 0 else None for l in lam_arr]
     rows = []
     for j, c in enumerate(candidates):
-        rows.append({"Marker": marker, "Candidate": names[c], "Order of entry": int(entry[j]),
+        rows.append({"Marker": marker, "Candidate": names[c], "Order of entry": entry[j],
                      "Coefficient at 1-SE": beta[j],
                      "Kept in bootstraps (%)": keep[j] / done * 100 if done else np.nan,
                      "Of those, negative (%)": sign_neg[j] / keep[j] * 100 if keep[j] else np.nan})
@@ -380,8 +485,72 @@ def lasso_tables(d, n_boot=100, progress=None):
 
 def data_key(data, n_boot):
     import hashlib
-    payload = data.to_csv(index=False, float_format="%.10g").encode() + str(n_boot).encode()
+    payload = data.to_csv(index=False, float_format="%.10g").encode() + f"{n_boot}|lasso-fixed-1se-rrng".encode()
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _kh_joint_p(fit, idx):
+    b = fit["b"][idx]
+    V = fit["cov"][np.ix_(idx, idx)]
+    F = float(b @ np.linalg.solve(V, b)) / len(idx)
+    return F, float(stats.f.sf(F, len(idx), fit["df"]))
+
+
+def _time_fits(y, v, lntg, yr):
+    one = np.ones_like(y)
+    mT = rma(y, v, np.column_stack([one, lntg]), ["intercept", "lnTG"])
+    mL = rma(y, v, np.column_stack([one, lntg, yr]), ["intercept", "lnTG", "yr"])
+    mQ = rma(y, v, np.column_stack([one, lntg, yr, yr ** 2]), ["intercept", "lnTG", "yr", "yr2"])
+    return mT, mL, mQ
+
+
+def time_pattern(d):
+    """Baseline ratio of two markers (log, mean of the two arms) against the year of the baseline blood draw,
+    adjusted for ln TG and for background statin (effect estimated within the statin-versus-placebo trials)."""
+    yr = d["year"].values - 2000
+    lntg = np.log(d["tg"].values)
+    sp = d["trial"].isin(STATIN_PLACEBO).values
+    rows, points, curves, by_trial = [], {}, {}, pd.DataFrame({"Trial": d["trial"], "Year": d["year"],
+                                                               "Baseline TG (mg/dL)": d["tg"],
+                                                               "Background statin": d["statin_bg"]})
+    for label, key, a, b in RATIOS:
+        y_raw = (np.log(d[f"base_c_{a}"] / d[f"base_c_{b}"]) + np.log(d[f"base_t_{a}"] / d[f"base_t_{b}"])).values / 2
+        eff = (np.log(d[f"{a}_t"] / d[f"{b}_t"]) - np.log(d[f"{a}_c"] / d[f"{b}_c"])).values[sp]
+        seff = float(eff.mean()) if len(eff) else 0.0
+        y = y_raw - seff * d["statin_bg"].values
+        v = d[f"v_{key}"].values
+        mT, mL, mQ = _time_fits(y, v, lntg, yr)
+        b = mQ["b"]
+        tv = -b[2] / (2 * b[3])
+        g = np.array([0.0, 0.0, -1 / (2 * b[3]), b[2] / (2 * b[3] ** 2)])
+        se_t = float(np.sqrt(g @ mQ["cov"] @ g))
+        tq = stats.t.ppf(0.975, mQ["df"])
+        _, joint_p = _kh_joint_p(mQ, [2, 3])
+        loo = []
+        for i in range(len(y)):
+            m = np.arange(len(y)) != i
+            loo.append(_time_fits(y[m], v[m], lntg[m], yr[m])[2]["p"][3])
+        no4s = ~d["trial"].str.upper().eq("4S").values
+        p_no4s = _time_fits(y[no4s], v[no4s], lntg[no4s], yr[no4s])[2]["p"][3] if (~no4s).any() else np.nan
+        rows.append({"Ratio": label, "Statin effect (log)": seff,
+                     "Linear trend (% per year)": 100 * (np.exp(mL["b"][2]) - 1), "p (linear)": mL["p"][2],
+                     "Curvature p": mQ["p"][3], "Time p (both terms)": joint_p,
+                     "R² of time (%)": 100 * max(0.0, (mT["tau2"] - mQ["tau2"]) / mT["tau2"]) if mT["tau2"] > 0 else 0.0,
+                     "Peak year": 2000 + tv, "Peak low": 2000 + tv - tq * se_t, "Peak high": 2000 + tv + tq * se_t,
+                     "TG p": mQ["p"][1], "SD between trials (%)": 100 * np.sqrt(mQ["tau2"]),
+                     "Curvature p without 4S": p_no4s, "Curvature p, leave one out (min)": min(loo),
+                     "Curvature p, leave one out (max)": max(loo)})
+        ref = lntg.mean()
+        points[label] = np.exp(y - b[1] * (lntg - ref))
+        grid = np.linspace(yr.min(), yr.max(), 200)
+        X = np.column_stack([np.ones_like(grid), np.full_like(grid, ref), grid, grid ** 2])
+        pred = X @ b
+        se = np.sqrt(np.einsum("ij,jk,ik->i", X, mQ["cov"], X))
+        curves[label] = pd.DataFrame({"year": 2000 + grid, "pred": np.exp(pred), "lo": np.exp(pred - tq * se),
+                                      "hi": np.exp(pred + tq * se)})
+        by_trial[label] = np.exp(y_raw) * 100
+    by_trial = by_trial.sort_values("Year", kind="stable").reset_index(drop=True)
+    return pd.DataFrame(rows), by_trial, points, curves
 
 
 def run_all(df, n_boot=100, progress=None, lasso_cache=None, labels=None):
@@ -393,6 +562,11 @@ def run_all(df, n_boot=100, progress=None, lasso_cache=None, labels=None):
     ab = absolute_models(d)
     rr = residual_risk(d)
     psd = percent_per_sd(d, fits)
+    missing_time = [t for t, ok in zip(d["trial"], np.isfinite(d[TIME_COLUMNS].to_numpy(float)).all(axis=1)) if not ok]
+    if missing_time:
+        tp_res, tp_trials, tp_points, tp_curves = None, None, None, None
+    else:
+        tp_res, tp_trials, tp_points, tp_curves = time_pattern(d)
     key = data_key(data, n_boot)
     if lasso_cache is not None and key in lasso_cache:
         l2, l7 = lasso_cache[key]
@@ -404,4 +578,5 @@ def run_all(df, n_boot=100, progress=None, lasso_cache=None, labels=None):
         "data": data, "derived": d, "rock1": r1, "rock1_wins": wins, "inputs": inputs, "relative": rel,
         "fits": fits, "tau2_null": null["tau2"], "absolute": ab, "residual_risk": rr, "percent_sd": psd,
         "lasso_dr": l2, "lasso_7": l7, "n_boot": n_boot, "key": key,
+        "time": tp_res, "time_trials": tp_trials, "time_missing": missing_time, "time_points": tp_points, "time_curves": tp_curves,
     }

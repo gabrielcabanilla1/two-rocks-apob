@@ -29,7 +29,7 @@ CACHE_FILE = DATA_DIR / "lasso_cache.pkl"
 VERSIONS_DIR = Path(os.environ.get("VERSIONS_DIR", DATA_DIR / "versions"))
 ORIGINAL = "Original"
 BOOT_CHOICES = [100, 500, 2000]
-DEFAULT_BOOT = 500
+DEFAULT_BOOT = 2000
 COLORS = {"apoB": "#1f3b73", "LDL-C": "#d9822b", "non-HDL-C": "#2a9d8f"}
 LOCK = threading.Lock()
 
@@ -80,9 +80,16 @@ PIN_NOTICE_JS = """
 """
 
 COLUMN_LEGEND = """
-**Lipids:** mg/dL, at baseline and at 1 year, in the control and treated groups. **HR and 95% CI:** outcome used in
-the analysis. **Follow-up:** median, in years. **Secondary prevention** and **Dose comparison:** 1 = yes, 0 = no.
-**ln baseline risk:** used only in the LASSO.
+**Lipids:** mg/dL, at baseline and at 1 year, in the control and treated groups; corrected values (means, except
+FOURIER, which are medians). **HR and 95% CI:** outcome used in the analysis. **Follow-up:** median, in years.
+**Secondary prevention** and **Dose comparison:** 1 = yes, 0 = no. **ln baseline risk:** used only in the LASSO.
+"""
+COLUMN_LEGEND_2 = """
+**Other lipids:** mg/dL, from the corrected lipid table (v22); means, except FOURIER (medians; its TC, HDL-C, TG and
+remnant are not in the table). Remnant (VLDL-C) = non-HDL-C − LDL-C. Not used in the calculations.
+**Lipid visit:** when the 1-year values were measured. **Time inputs**, used only in the Time tab: year = midpoint of the
+randomization window; background statin = share of patients on a statin at baseline (0 to 1); baseline TG for Time =
+mean of the two arms on the log scale (FOURIER: Circulation 2020, Table 1).
 """
 
 F_ROCK1 = "% fall = (treated baseline − treated at 1 year) ÷ treated baseline × 100. REVEAL: LDL-C not compared."
@@ -93,12 +100,18 @@ F_ROCK2 = ("ln HR = b₀ + b₁·(Δ ÷ 10). HR at Δ = 0 = e^b₀: where the li
            "from HR 1. REML + Knapp–Hartung. R² = (τ²₀ − τ²) ÷ τ²₀.")
 F_META = ("ln HR = b₀ + b₁·(Δ ÷ 10) [+ b₂·(Residual ÷ 10)]. REML + Knapp–Hartung. "
           "R² = (τ²₀ − τ²) ÷ τ²₀.")
-F_LASSO = ("Weighted LASSO on ln HR: weights 1 ÷ (v + τ²₀), standardized, leave-one-out CV, 1-SE rule; "
-           "kept = % of bootstraps with a non-zero coefficient at 1-SE. Negative = lower HR.")
+F_LASSO = ("Weighted LASSO on ln HR: weights 1 ÷ (v + τ²₀), standardized, leave-one-out CV, 1-SE rule. "
+           "Kept = % of bootstrap resamples (R's set.seed(2026)) with a non-zero coefficient at the 1-SE λ of all "
+           "14 trials. Negative = lower HR.")
 F_ABS = "Events avoided per 100 patient-years = (control risk − treated risk) ÷ follow-up × 100. REML + Knapp–Hartung."
-F_RR = "Treated events per 100 patient-years = e_t ÷ n_t ÷ follow-up × 100, regressed on Residual ÷ 10."
+F_RR = ("Treated events per 100 patient-years = events, treated ÷ patients, treated ÷ follow-up × 100, "
+        "regressed on Residual ÷ 10.")
 F_PSD = ("Fall in SD = Δ ÷ SD (Boekholdt 2012). Pooled: ln HR ÷ fall, random effects. "
          "% per SD = (1 − HR^(1 ÷ fall)) × 100.")
+F_TIME = ("Ratio = baseline value of one marker ÷ the other, mean of the two arms, log scale, minus the background-statin "
+          "effect (mean within the 7 statin-versus-placebo trials × share on a statin). Model: ratio ~ ln TG + year + "
+          "year². REML + Knapp–Hartung. Peak shown when curvature p < 0.05.")
+F_TIME_TRIALS = "Baseline ratios × 100, mean of the two arms, before any adjustment."
 
 DATA_COLUMNS = [
     ("trial", "Trial"),
@@ -115,30 +128,54 @@ DATA_COLUMNS = [
     ("secondary", "Secondary prevention"), ("dose_comparison", "Dose comparison"),
     ("ln_baseline_risk", "ln baseline risk"),
 ]
-HIDDEN_COLUMNS = ["non_ldlr", "delta_override_ldl"]
+DATA2_COLUMNS = [("trial", "Trial"), ("lipid_visit", "Lipid visit"), ("statistic", "Statistic")] + [
+    (col, f"{label} {arm} {visit}")
+    for key, label in A.OTHER_LIPIDS
+    for col, arm, visit in ((f"base_c_{key}", "control", "baseline"), (f"{key}_c", "control", "1 year"),
+                            (f"base_t_{key}", "treated", "baseline"), (f"{key}_t", "treated", "1 year"))
+] + [("year", "Year (randomization midpoint)"), ("statin_bg", "Background statin (0–1)"),
+     ("tg", "Baseline TG for Time (mg/dL)")]
+HIDDEN_COLUMNS = ["non_ldlr", "delta_override_ldl", "v_apoB_nonHDL", "v_apoB_LDL", "v_LDL_nonHDL"]
 TO_DISPLAY = dict(DATA_COLUMNS)
 TO_INTERNAL = {d: i for i, d in DATA_COLUMNS}
-LABELS = TO_DISPLAY | {"non_ldlr": "Non-LDLR drug", "delta_override_ldl": "LDL-C Δ override"}
+TO_DISPLAY2 = dict(DATA2_COLUMNS)
+TO_INTERNAL2 = {d: i for i, d in DATA2_COLUMNS}
+LABELS = TO_DISPLAY | TO_DISPLAY2 | {"non_ldlr": "Non-LDLR drug", "delta_override_ldl": "LDL-C Δ override",
+                       "v_apoB_nonHDL": "variance of apoB/non-HDL-C", "v_apoB_LDL": "variance of apoB/LDL-C",
+                       "v_LDL_nonHDL": "variance of LDL-C/non-HDL-C"}
 MARKER_ORDER = ["LDL-C", "non-HDL-C", "apoB"]
 ROCK1_ORDER = MARKER_ORDER
 ROCK1_COLUMNS = ["Trial"] + [f"{n} fall (%)" for n in ROCK1_ORDER] + ["Falls least"]
 
 
 def to_display(df):
-    return pd.DataFrame(df)[[i for i, _ in DATA_COLUMNS]].rename(columns=TO_DISPLAY)
+    return pd.DataFrame(df).reindex(columns=[i for i, _ in DATA_COLUMNS]).rename(columns=TO_DISPLAY)
+
+
+def to_display2(df):
+    return pd.DataFrame(df).reindex(columns=[i for i, _ in DATA2_COLUMNS]).rename(columns=TO_DISPLAY2)
 
 
 def hidden_of(df):
-    return pd.DataFrame(df)[["trial"] + HIDDEN_COLUMNS].copy()
+    return pd.DataFrame(df).reindex(columns=["trial"] + HIDDEN_COLUMNS).copy()
 
 
-def to_internal(display_df, hidden):
+def to_internal(display_df, display2_df, hidden):
     d = pd.DataFrame(display_df).copy()
     missing = [c for c in TO_INTERNAL if c not in d.columns]
     if missing:
         raise A.DataError("Missing columns: " + ", ".join(missing))
     d = d[list(TO_INTERNAL)].rename(columns=TO_INTERNAL)
     d["trial"] = d["trial"].astype(str).str.strip()
+    d = d[d["trial"].ne("") & d["trial"].ne("nan")]
+    d2 = pd.DataFrame(display2_df).copy() if display2_df is not None else pd.DataFrame(columns=list(TO_INTERNAL2))
+    d2 = d2.reindex(columns=list(TO_INTERNAL2)).rename(columns=TO_INTERNAL2)
+    d2["trial"] = d2["trial"].astype(str).str.strip()
+    absent = [t for t in d["trial"] if t not in set(d2["trial"])]
+    if absent:
+        raise A.DataError("The second table has no row for: " + ", ".join(absent) +
+                          ". Use the same trial names in both tables.")
+    d = d.merge(d2.drop_duplicates("trial"), on="trial", how="left")
     h = pd.DataFrame(hidden).copy() if hidden is not None else pd.DataFrame(columns=["trial"] + HIDDEN_COLUMNS)
     h["trial"] = h["trial"].astype(str).str.strip()
     d = d.merge(h.drop_duplicates("trial"), on="trial", how="left")
@@ -219,9 +256,14 @@ def read_version(name):
     if name not in idx:
         raise A.DataError(f"Version “{name}” was not found.")
     try:
-        return pd.read_csv(VERSIONS_DIR / idx[name]["file"])
+        df = pd.read_csv(VERSIONS_DIR / idx[name]["file"])
     except Exception:
         raise A.DataError(f"The file for version “{name}” could not be read.")
+    missing = [c for c in A.ALL_COLUMNS if c not in df.columns]
+    if missing:
+        orig = load_original()[["trial"] + missing]
+        df = df.merge(orig, on="trial", how="left")
+    return df
 
 
 def clean_name(name):
@@ -385,6 +427,51 @@ def rock2_table(res):
     })
 
 
+TIME_COLORS = {"apoB / non-HDL-C": "#1f3b73", "apoB / LDL-C": "#7a3e9d", "LDL-C / non-HDL-C": "#d9822b"}
+
+
+TIME_LABELS = [label for label, _, _, _ in A.RATIOS]
+TIME_DEFAULT = TIME_LABELS[0]
+
+
+def time_figure(res, label=TIME_DEFAULT):
+    if res.get("time") is None:
+        fig, ax = plt.subplots(figsize=(9, 1.2))
+        ax.axis("off")
+        ax.text(0.5, 0.5, "Time inputs are missing", ha="center", va="center")
+        return fig
+    if label not in TIME_LABELS:
+        label = TIME_DEFAULT
+    d = res["derived"]
+    r = res["time"].set_index("Ratio").loc[label]
+    cur = res["time_curves"][label]
+    pts = res["time_points"][label] * 100
+    col = TIME_COLORS[label]
+    fig, ax = plt.subplots(figsize=(9, 5.2))
+    ax.fill_between(cur["year"], cur["lo"] * 100, cur["hi"] * 100, color=col, alpha=0.12, label="95% CI")
+    ax.plot(cur["year"], cur["pred"] * 100, color=col, lw=2, label="Year + year²")
+    ax.scatter(d["year"], pts, color=col, s=46, zorder=3, label="Trial")
+    for x, yv, name in zip(d["year"], pts, d["trial"]):
+        ax.annotate(name, (x, yv), fontsize=8, xytext=(4, 4), textcoords="offset points")
+    txt = f"curvature p = {r['Curvature p']:.3f}"
+    if r["Curvature p"] < 0.05:
+        txt += f"; peak {r['Peak year']:.0f} ({r['Peak low']:.0f}–{r['Peak high']:.0f})"
+    ax.set_title(label, fontsize=12)
+    ax.text(0.01, 0.02, txt, transform=ax.transAxes, fontsize=9, va="bottom")
+    ax.set_xlabel("Year (randomization midpoint)")
+    ax.set_ylabel(f"{label} × 100 (adjusted to mean TG and no statin)")
+    ax.legend(frameon=False, fontsize=9, loc="best")
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+def on_time_ratio(res, label):
+    if res is None:
+        return gr.update()
+    return time_figure(res, label)
+
+
 def tables(res):
     r1 = fmt(res["rock1"][ROCK1_COLUMNS], {"apoB fall (%)": 1, "LDL-C fall (%)": 1, "non-HDL-C fall (%)": 1})
     reveal = r1["Trial"].str.upper().str.startswith("REVEAL")
@@ -404,13 +491,43 @@ def tables(res):
     wins = res["rock1_wins"]
     k = len(res["rock1"])
     rock1_md = f"### apoB falls least in **{wins} of {k}** trials"
-    return r1, inputs, rel, delta_only, l2, l7, ab, rr, psd, rock1_md
+    if res.get("time") is None:
+        miss = ", ".join(res.get("time_missing") or [])
+        msg = pd.DataFrame({"Message": [f"Year, baseline TG, background statin or their variances are missing for: {miss}."]})
+        return r1, inputs, rel, delta_only, l2, l7, ab, rr, psd, rock1_md, msg, msg
+    tres = res["time"]
+    p3 = lambda x: "" if pd.isna(x) else ("<0.001" if x < 0.001 else f"{x:.3f}")
+    time_tbl = pd.DataFrame({
+        "Ratio": tres["Ratio"],
+        "Linear trend (% per year)": tres["Linear trend (% per year)"].map(lambda x: f"{x:+.2f}"),
+        "p (linear)": tres["p (linear)"].map(p3),
+        "Curvature p": tres["Curvature p"].map(p3),
+        "Time p (both terms)": tres["Time p (both terms)"].map(p3),
+        "R² of time (%)": tres["R² of time (%)"].map(lambda x: f"{x:.0f}"),
+        "Peak year (95% CI)": [f"{p:.0f} ({lo:.0f}–{hi:.0f})" if cp < 0.05 else "—"
+                               for p, lo, hi, cp in zip(tres["Peak year"], tres["Peak low"], tres["Peak high"],
+                                                        tres["Curvature p"])],
+        "Curvature p without 4S": tres["Curvature p without 4S"].map(p3),
+        "Leave one out: curvature p": [f"{p3(a)}–{p3(b)}" for a, b in zip(tres["Curvature p, leave one out (min)"],
+                                                                        tres["Curvature p, leave one out (max)"])],
+    })
+    tt = res["time_trials"].copy()
+    time_trials = pd.DataFrame({
+        "Trial": tt["Trial"], "Year": tt["Year"].map(lambda x: f"{x:.1f}"),
+        "Baseline TG (mg/dL)": tt["Baseline TG (mg/dL)"].map(lambda x: f"{x:.0f}"),
+        "Background statin": tt["Background statin"].map(lambda x: f"{x:.2f}"),
+        "apoB per 100 non-HDL-C": tt["apoB / non-HDL-C"].map(lambda x: f"{x:.1f}"),
+        "apoB per 100 LDL-C": tt["apoB / LDL-C"].map(lambda x: f"{x:.1f}"),
+        "LDL-C per 100 non-HDL-C": tt["LDL-C / non-HDL-C"].map(lambda x: f"{x:.1f}"),
+    })
+    return r1, inputs, rel, delta_only, l2, l7, ab, rr, psd, rock1_md, time_tbl, time_trials
 
 
 def excel_file(res, label):
     path = Path(tempfile.gettempdir()) / f"Results_{re.sub(r'[^A-Za-z0-9]+', '_', label)[:40]}.xlsx"
     with pd.ExcelWriter(path) as xw:
         to_display(res["data"]).to_excel(xw, sheet_name="Data", index=False)
+        to_display2(res["data"]).to_excel(xw, sheet_name="Other lipids and Time inputs", index=False)
         res["rock1"][ROCK1_COLUMNS].to_excel(xw, sheet_name="Rock 1", index=False)
         rock2_numeric(res).to_excel(xw, sheet_name="Rock 2", index=False)
         inputs_ordered(res).to_excel(xw, sheet_name="Delta and Residual", index=False)
@@ -420,6 +537,9 @@ def excel_file(res, label):
         by_marker(res["absolute"]).to_excel(xw, sheet_name="Absolute benefit", index=False)
         by_marker(res["residual_risk"]).to_excel(xw, sheet_name="Residual risk", index=False)
         by_marker(res["percent_sd"]).to_excel(xw, sheet_name="Percent per SD", index=False)
+        if res.get("time") is not None:
+            res["time"].to_excel(xw, sheet_name="Time results", index=False)
+            res["time_trials"].to_excel(xw, sheet_name="Time by trial", index=False)
     return str(path)
 
 
@@ -436,13 +556,14 @@ def status_text(label, res):
             f"LASSO bootstraps: {res['n_boot']} · {when}")
 
 
-def render(res, label, marker, delta_mg, calc=(160, 80, 30)):
+def render(res, label, marker, delta_mg, calc=(160, 80, 30), time_ratio=TIME_DEFAULT):
     res = dict(res, label=label)
     t = tables(res)
     return (
         res, status_text(label, res), t[9], t[0], rock1_figure(res), t[3],
         rock2_figure(res, marker, delta_mg), prediction_md(res, marker, delta_mg), t[1], t[2], t[4], t[5],
         t[6], t[7], t[8], excel_file(res, label), calculator(res, marker, *calc), "",
+        t[10], time_figure(res, time_ratio), t[11],
     )
 
 
@@ -482,30 +603,31 @@ def on_start():
     return render(ORIGINAL_RESULTS, ORIGINAL, "apoB", 30) + (gr.update(choices=version_names(), value=ORIGINAL),)
 
 
-def on_update(df, hidden, version, n_boot, marker, delta_mg, base_a, base_b, pct, progress=gr.Progress()):
+def on_update(df, df2, hidden, version, n_boot, marker, delta_mg, base_a, base_b, pct, time_ratio=TIME_DEFAULT,
+              progress=gr.Progress()):
     try:
         progress(0, desc="Meta-regressions")
-        data = to_internal(df, hidden)
+        data = to_internal(df, df2, hidden)
         res = compute(data, n_boot, progress=lambda f: progress(f, desc="LASSO bootstraps"))
         label = version if (version and same_data(data, read_version(version))) else f"{version or ORIGINAL} (unsaved edits)"
-        out = render(res, label, marker, delta_mg, (base_a, base_b, pct))
+        out = render(res, label, marker, delta_mg, (base_a, base_b, pct), time_ratio)
         return out + ("Tables updated.",)
     except A.DataError as e:
         gr.Warning(str(e))
-        return tuple(gr.update() for _ in range(18)) + (f"**Not updated.** {e}",)
+        return tuple(gr.update() for _ in range(21)) + (f"**Not updated.** {e}",)
     except Exception:
         gr.Warning(print_safe_error)
-        return tuple(gr.update() for _ in range(18)) + (f"**Not updated.** {print_safe_error}",)
+        return tuple(gr.update() for _ in range(21)) + (f"**Not updated.** {print_safe_error}",)
 
 
-def on_save(df, hidden, name, current):
+def on_save(df, df2, hidden, name, current):
     name = clean_name(name)
     problem = check_name(name)
     if problem:
         gr.Warning(problem)
         return gr.update(), f"**Not saved.** {problem}"
     try:
-        data = A.validate(to_internal(df, hidden), LABELS)
+        data = A.validate(to_internal(df, df2, hidden), LABELS)
     except A.DataError as e:
         gr.Warning(str(e))
         return gr.update(), f"**Not saved.** {e}"
@@ -552,11 +674,11 @@ def on_load(version):
     try:
         df = read_version(version)
         name = "" if version == ORIGINAL else version
-        return (to_display(df), hidden_of(df), name,
-                f"Loaded **{version}**. Edit the table, then **Save** (with a name) or **Update**.")
+        return (to_display(df), to_display2(df), hidden_of(df), name,
+                f"Loaded **{version}**. Edit the tables, then **Save** (with a name) or **Update**.")
     except Exception as e:
         gr.Warning(str(e))
-        return gr.update(), gr.update(), gr.update(), f"**Could not load.** {e}"
+        return gr.update(), gr.update(), gr.update(), gr.update(), f"**Could not load.** {e}"
 
 
 def on_lasso(res, n_boot, progress=gr.Progress()):
@@ -613,13 +735,16 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
                 load_btn = gr.Button("Load version", scale=1)
             data_df = gr.Dataframe(value=to_display(load_original()), interactive=True, wrap=False, max_height=520,
                                    label="Trial data (editable)")
+            gr.Markdown(COLUMN_LEGEND)
+            data2_df = gr.Dataframe(value=to_display2(load_original()), interactive=True, wrap=False, max_height=520,
+                                    static_columns=[0], label="Other lipids and Time inputs (editable)")
+            gr.Markdown(COLUMN_LEGEND_2)
             name_tb = gr.Textbox(label="Version name", placeholder="Type a name to save these data")
             with gr.Row():
                 save_btn = gr.Button("Save", variant="primary")
                 update_btn = gr.Button("Update", variant="secondary")
                 rename_btn = gr.Button("Rename loaded version", size="sm")
             msg = gr.Markdown()
-            gr.Markdown(COLUMN_LEGEND)
             results_file = gr.File(label="Results (Excel)", interactive=False)
         with gr.Tab("Rock 1"):
             rock1_md = gr.Markdown()
@@ -664,27 +789,36 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             formula(F_RR)
             psd_tbl = gr.Dataframe(interactive=False, label="Percent per SD")
             formula(F_PSD)
+        with gr.Tab("Time"):
+            time_tbl = gr.Dataframe(interactive=False, label="Baseline ratio of two markers by year (14 trials)")
+            formula(F_TIME)
+            time_ratio_rb = gr.Radio(TIME_LABELS, value=TIME_DEFAULT, label="Ratio to plot")
+            time_plot = gr.Plot(label="Ratio by year")
+            time_trials_tbl = gr.Dataframe(interactive=False, label="By trial, sorted by year")
+            formula(F_TIME_TRIALS)
     gr.HTML(NOTICE, elem_id="notice-bar")
 
     outputs = [state, status, rock1_md, rock1_tbl, rock1_plot, delta_only_tbl, rock2_plot, pred_md, inputs_tbl,
-               rel_tbl, lasso2_tbl, lasso7_tbl, abs_tbl, rr_tbl, psd_tbl, results_file, calc_tbl, lasso_note]
+               rel_tbl, lasso2_tbl, lasso7_tbl, abs_tbl, rr_tbl, psd_tbl, results_file, calc_tbl, lasso_note,
+               time_tbl, time_plot, time_trials_tbl]
 
     demo.load(on_start, None, outputs + [version_dd])
-    update_btn.click(on_update, [data_df, hidden_state, version_dd, boot_dd, marker_rb, delta_sl, base_a, base_b,
-                                 pct_sl],
+    update_btn.click(on_update, [data_df, data2_df, hidden_state, version_dd, boot_dd, marker_rb, delta_sl, base_a,
+                                 base_b, pct_sl, time_ratio_rb],
                      outputs + [msg],
                      concurrency_limit=1, concurrency_id="compute")
     boot_dd.input(on_lasso, [state, boot_dd], [state, lasso2_tbl, lasso7_tbl, status, results_file, lasso_note],
                   concurrency_limit=1, concurrency_id="compute")
-    save_btn.click(on_save, [data_df, hidden_state, name_tb, version_dd], [version_dd, msg])
+    save_btn.click(on_save, [data_df, data2_df, hidden_state, name_tb, version_dd], [version_dd, msg])
     rename_btn.click(on_rename, [name_tb, version_dd], [version_dd, msg])
-    load_btn.click(on_load, [version_dd], [data_df, hidden_state, name_tb, msg])
+    load_btn.click(on_load, [version_dd], [data_df, data2_df, hidden_state, name_tb, msg])
     marker_rb.change(on_marker, [state, marker_rb, delta_sl], [rock2_plot, pred_md])
     delta_sl.release(on_marker, [state, marker_rb, delta_sl], [rock2_plot, pred_md])
     calc_inputs = [state, marker_rb, base_a, base_b, pct_sl]
     calc_btn.click(calculator, calc_inputs, calc_tbl)
     marker_rb.change(calculator, calc_inputs, calc_tbl)
     pct_sl.release(calculator, calc_inputs, calc_tbl)
+    time_ratio_rb.change(on_time_ratio, [state, time_ratio_rb], time_plot)
 
 
 def auth():
