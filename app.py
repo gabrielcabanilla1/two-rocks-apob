@@ -15,6 +15,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 
@@ -80,6 +81,8 @@ PIN_NOTICE_JS = """
 """
 
 COLUMN_LEGEND = """
+**Include:** ticked trials are used in every table and figure; untick a trial to leave it out, then press **Update**
+(at least 5 trials; the Time tab needs 6).
 **Lipids:** mg/dL, at baseline and at 1 year, in the control and treated groups; corrected values (means, except
 FOURIER, which are medians). **HR and 95% CI:** outcome used in the analysis. **Follow-up:** median, in years.
 **Secondary prevention** and **Dose comparison:** 1 = yes, 0 = no. **ln baseline risk:** used only in the LASSO.
@@ -101,19 +104,20 @@ F_ROCK2 = ("ln HR = b₀ + b₁·(Δ ÷ 10). HR at Δ = 0 = e^b₀: where the li
 F_META = ("ln HR = b₀ + b₁·(Δ ÷ 10) [+ b₂·(Residual ÷ 10)]. REML + Knapp–Hartung. "
           "R² = (τ²₀ − τ²) ÷ τ²₀.")
 F_LASSO = ("Weighted LASSO on ln HR: weights 1 ÷ (v + τ²₀), standardized, leave-one-out CV, 1-SE rule. "
-           "Kept = % of bootstrap resamples (R's set.seed(2026)) with a non-zero coefficient at the 1-SE λ of all "
-           "14 trials. Negative = lower HR.")
+           "Kept = % of bootstrap resamples (R's set.seed(2026)) with a non-zero coefficient at the 1-SE λ of the "
+           "included trials. Negative = lower HR.")
 F_ABS = "Events avoided per 100 patient-years = (control risk − treated risk) ÷ follow-up × 100. REML + Knapp–Hartung."
 F_RR = ("Treated events per 100 patient-years = events, treated ÷ patients, treated ÷ follow-up × 100, "
         "regressed on Residual ÷ 10.")
 F_PSD = ("Fall in SD = Δ ÷ SD (Boekholdt 2012). Pooled: ln HR ÷ fall, random effects. "
          "% per SD = (1 − HR^(1 ÷ fall)) × 100.")
 F_TIME = ("Ratio = baseline value of one marker ÷ the other, mean of the two arms, log scale, minus the background-statin "
-          "effect (mean within the 7 statin-versus-placebo trials × share on a statin). Model: ratio ~ ln TG + year + "
+          "effect (mean within the included statin-versus-placebo trials × share on a statin). Model: ratio ~ ln TG + year + "
           "year². REML + Knapp–Hartung. Peak shown when curvature p < 0.05.")
 F_TIME_TRIALS = "Baseline ratios × 100, mean of the two arms, before any adjustment."
 
 DATA_COLUMNS = [
+    ("include", "Include"),
     ("trial", "Trial"),
     ("base_c_ldl", "LDL-C control baseline"), ("ldl_c", "LDL-C control 1 year"),
     ("base_t_ldl", "LDL-C treated baseline"), ("ldl_t", "LDL-C treated 1 year"),
@@ -148,8 +152,34 @@ ROCK1_ORDER = MARKER_ORDER
 ROCK1_COLUMNS = ["Trial"] + [f"{n} fall (%)" for n in ROCK1_ORDER] + ["Falls least"]
 
 
+DATA_TYPES = ["bool"] + ["str"] * (len(DATA_COLUMNS) - 1)
+
+
+def as_bool(x):
+    """Include flag from a checkbox, a CSV or a typed value; anything unclear counts as included."""
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return True
+    return str(x).strip().lower() not in ("false", "0", "no", "n", "f")
+
+
+def include_of(df):
+    df = pd.DataFrame(df)
+    if "include" not in df.columns:
+        return pd.Series(True, index=df.index)
+    return df["include"].map(as_bool).astype(bool)
+
+
+def include_map(df):
+    df = pd.DataFrame(df)
+    return dict(zip(df["trial"].astype(str).str.strip(), include_of(df)))
+
+
 def to_display(df):
-    return pd.DataFrame(df).reindex(columns=[i for i, _ in DATA_COLUMNS]).rename(columns=TO_DISPLAY)
+    df = pd.DataFrame(df).copy()
+    df["include"] = include_of(df)
+    return df.reindex(columns=[i for i, _ in DATA_COLUMNS]).rename(columns=TO_DISPLAY)
 
 
 def to_display2(df):
@@ -162,10 +192,13 @@ def hidden_of(df):
 
 def to_internal(display_df, display2_df, hidden):
     d = pd.DataFrame(display_df).copy()
+    if TO_DISPLAY["include"] not in d.columns:
+        d[TO_DISPLAY["include"]] = True
     missing = [c for c in TO_INTERNAL if c not in d.columns]
     if missing:
         raise A.DataError("Missing columns: " + ", ".join(missing))
     d = d[list(TO_INTERNAL)].rename(columns=TO_INTERNAL)
+    d["include"] = d["include"].map(as_bool).astype(bool)
     d["trial"] = d["trial"].astype(str).str.strip()
     d = d[d["trial"].ne("") & d["trial"].ne("nan")]
     d2 = pd.DataFrame(display2_df).copy() if display2_df is not None else pd.DataFrame(columns=list(TO_INTERNAL2))
@@ -180,7 +213,15 @@ def to_internal(display_df, display2_df, hidden):
     h["trial"] = h["trial"].astype(str).str.strip()
     d = d.merge(h.drop_duplicates("trial"), on="trial", how="left")
     d["non_ldlr"] = pd.to_numeric(d["non_ldlr"], errors="coerce").fillna(0)
-    return d[A.ALL_COLUMNS]
+    return d[A.ALL_COLUMNS + ["include"]]
+
+
+def with_include(data, source):
+    """Validated data plus the include flag of each trial, taken from `source` by trial name."""
+    inc = include_map(source)
+    out = data.copy()
+    out["include"] = out["trial"].map(inc).fillna(True).astype(bool)
+    return out
 
 
 def load_original():
@@ -304,7 +345,7 @@ def file_for(name):
 
 def same_data(a, b):
     try:
-        return A.validate(a).round(8).equals(A.validate(b).round(8))
+        return A.validate(a).round(8).equals(A.validate(b).round(8)) and include_map(a) == include_map(b)
     except Exception:
         return False
 
@@ -351,7 +392,8 @@ def change_note(n_changed, old_n, new_n):
 
 def rock1_figure(res):
     t = res["rock1"]
-    fig, ax = plt.subplots(figsize=(9, 0.42 * len(t) + 1.4))
+    fig = Figure(figsize=(9, 0.42 * len(t) + 1.4))
+    ax = fig.subplots()
     y = np.arange(len(t))
     h = 0.26
     for i, n in enumerate(ROCK1_ORDER):
@@ -376,7 +418,8 @@ def rock2_figure(res, marker, delta_mg=None):
     x = d[f"delta_{marker}"].values
     hr = d["hr"].values
     w = 1 / (d["vi"].values + fit["tau2"])
-    fig, ax = plt.subplots(figsize=(9, 5.2))
+    fig = Figure(figsize=(9, 5.2))
+    ax = fig.subplots()
     ax.scatter(x, hr, s=w / w.max() * 900, color=COLORS[marker], alpha=0.45, edgecolor=COLORS[marker],
                label="Trial (size = weight)")
     for xi, yi, name in zip(x, hr, d["trial"]):
@@ -450,9 +493,11 @@ TIME_DEFAULT = TIME_LABELS[0]
 
 def time_figure(res, label=TIME_DEFAULT):
     if res.get("time") is None:
-        fig, ax = plt.subplots(figsize=(9, 1.2))
+        fig = Figure(figsize=(9, 1.2))
+        ax = fig.subplots()
         ax.axis("off")
-        ax.text(0.5, 0.5, "Time inputs are missing", ha="center", va="center")
+        ax.text(0.5, 0.5, "Time inputs are missing" if res.get("time_missing") else
+                f"The Time analysis needs at least {A.MIN_TIME_TRIALS} included trials", ha="center", va="center")
         return fig
     if label not in TIME_LABELS:
         label = TIME_DEFAULT
@@ -461,7 +506,8 @@ def time_figure(res, label=TIME_DEFAULT):
     cur = res["time_curves"][label]
     pts = res["time_points"][label] * 100
     col = TIME_COLORS[label]
-    fig, ax = plt.subplots(figsize=(9, 5.2))
+    fig = Figure(figsize=(9, 5.2))
+    ax = fig.subplots()
     ax.fill_between(cur["year"], cur["lo"] * 100, cur["hi"] * 100, color=col, alpha=0.12, label="95% CI")
     ax.plot(cur["year"], cur["pred"] * 100, color=col, lw=2, label="Year + year²")
     ax.scatter(d["year"], pts, color=col, s=46, zorder=3, label="Trial")
@@ -506,8 +552,7 @@ def tables(res):
     k = len(res["rock1"])
     rock1_md = f"### apoB falls least in **{wins} of {k}** trials"
     if res.get("time") is None:
-        miss = ", ".join(res.get("time_missing") or [])
-        msg = pd.DataFrame({"Message": [f"Year, baseline TG, background statin or their variances are missing for: {miss}."]})
+        msg = pd.DataFrame({"Message": [time_message(res)]})
         return r1, inputs, rel, delta_only, l2, l7, ab, rr, psd, rock1_md, msg, msg
     tres = res["time"]
     p3 = lambda x: "" if pd.isna(x) else ("<0.001" if x < 0.001 else f"{x:.3f}")
@@ -539,9 +584,10 @@ def tables(res):
 
 def excel_file(res, label):
     path = Path(tempfile.gettempdir()) / f"Results_{re.sub(r'[^A-Za-z0-9]+', '_', label)[:40]}.xlsx"
+    full = res.get("data_full", res["data"])
     with pd.ExcelWriter(path) as xw:
-        to_display(res["data"]).to_excel(xw, sheet_name="Data", index=False)
-        to_display2(res["data"]).to_excel(xw, sheet_name="Other lipids and Time inputs", index=False)
+        to_display(full).to_excel(xw, sheet_name="Data", index=False)
+        to_display2(full).to_excel(xw, sheet_name="Other lipids and Time inputs", index=False)
         res["rock1"][ROCK1_COLUMNS].to_excel(xw, sheet_name="Rock 1", index=False)
         rock2_numeric(res).to_excel(xw, sheet_name="Rock 2", index=False)
         inputs_ordered(res).to_excel(xw, sheet_name="Delta and Residual", index=False)
@@ -558,16 +604,33 @@ def excel_file(res, label):
 
 
 def compute(df, n_boot, progress=None):
+    """Validate every row, then run the analyses on the trials whose Include box is ticked."""
+    full = with_include(A.validate(df, LABELS), df)
+    used = full[full["include"]].drop(columns="include").reset_index(drop=True)
+    if len(used) < A.MIN_TRIALS:
+        raise A.DataError(f"Tick at least {A.MIN_TRIALS} trials in the Include column (now {len(used)}).")
     with LOCK:
-        res = A.run_all(df, n_boot=int(n_boot), progress=progress, lasso_cache=LASSO_CACHE, labels=LABELS)
+        res = A.run_all(used, n_boot=int(n_boot), progress=progress, lasso_cache=LASSO_CACHE, labels=LABELS)
         save_cache(LASSO_CACHE)
+    res["data_full"] = full
+    res["excluded"] = list(full.loc[~full["include"], "trial"])
     return res
 
 
 def status_text(label, res):
     when = datetime.now().strftime("%Y-%m-%d %H:%M")
-    return (f"**Tables computed from:** {label} · {len(res['data'])} trials · "
+    k = len(res["data"])
+    excluded = res.get("excluded") or []
+    trials = f"{k} trials" if not excluded else f"{k} of {k + len(excluded)} trials (left out: {', '.join(excluded)})"
+    return (f"**Tables computed from:** {label} · {trials} · "
             f"LASSO bootstraps: {res['n_boot']} · {when}")
+
+
+def time_message(res):
+    miss = res.get("time_missing") or []
+    if miss:
+        return f"Year, baseline TG, background statin or their variances are missing for: {', '.join(miss)}."
+    return f"The Time analysis needs at least {A.MIN_TIME_TRIALS} included trials."
 
 
 def render(res, label, marker, delta_mg, calc=(160, 80, 30), time_ratio=TIME_DEFAULT):
@@ -642,7 +705,8 @@ def on_save(df, df2, hidden, name, current):
         gr.Warning(problem)
         return gr.update(), f"**Not saved.** {problem}"
     try:
-        data = A.validate(to_internal(df, df2, hidden), LABELS)
+        raw = to_internal(df, df2, hidden)
+        data = with_include(A.validate(raw, LABELS), raw)
     except A.DataError as e:
         gr.Warning(str(e))
         return gr.update(), f"**Not saved.** {e}"
@@ -748,8 +812,8 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             with gr.Row():
                 version_dd = gr.Dropdown(choices=[ORIGINAL], value=ORIGINAL, label="Version", scale=3)
                 load_btn = gr.Button("Load version", scale=1)
-            data_df = gr.Dataframe(value=to_display(load_original()), interactive=True, wrap=False, max_height=520,
-                                   label="Trial data (editable)")
+            data_df = gr.Dataframe(value=to_display(load_original()), datatype=DATA_TYPES, interactive=True,
+                                   wrap=False, max_height=520, label="Trial data (editable)")
             gr.Markdown(COLUMN_LEGEND)
             data2_df = gr.Dataframe(value=to_display2(load_original()), interactive=True, wrap=False, max_height=520,
                                     static_columns=[0], label="Other lipids and Time inputs (editable)")
@@ -805,7 +869,7 @@ with gr.Blocks(title="Two rocks: apoB, LDL-C and non-HDL-C") as demo:
             psd_tbl = gr.Dataframe(interactive=False, label="Percent per SD")
             formula(F_PSD)
         with gr.Tab("Time"):
-            time_tbl = gr.Dataframe(interactive=False, label="Baseline ratio of two markers by year (14 trials)")
+            time_tbl = gr.Dataframe(interactive=False, label="Baseline ratio of two markers by year")
             formula(F_TIME)
             time_ratio_rb = gr.Radio(TIME_LABELS, value=TIME_DEFAULT, label="Ratio to plot")
             time_plot = gr.Plot(label="Ratio by year")

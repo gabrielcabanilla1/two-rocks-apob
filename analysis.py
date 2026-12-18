@@ -28,6 +28,8 @@ RATIOS = [("apoB / non-HDL-C", "apoB_nonHDL", "apob", "nonhdl"),
           ("apoB / LDL-C", "apoB_LDL", "apob", "ldl"),
           ("LDL-C / non-HDL-C", "LDL_nonHDL", "ldl", "nonhdl")]
 BINARY_COLUMNS = ["secondary", "non_ldlr", "dose_comparison"]
+MIN_TRIALS = 5
+MIN_TIME_TRIALS = 6
 
 
 class DataError(ValueError):
@@ -45,8 +47,8 @@ def validate(df, labels=None):
     df = df.reindex(columns=ALL_COLUMNS)
     df["trial"] = df["trial"].astype(str).str.strip()
     df = df[df["trial"].ne("") & df["trial"].ne("nan")].reset_index(drop=True)
-    if len(df) < 5:
-        raise DataError("At least 5 trials are needed.")
+    if len(df) < MIN_TRIALS:
+        raise DataError(f"At least {MIN_TRIALS} trials are needed.")
     if df["trial"].duplicated().any():
         raise DataError("Trial names must be unique.")
     for c in NUMERIC_COLUMNS + ["delta_override_ldl"] + OTHER_COLUMNS:
@@ -242,11 +244,15 @@ def residual_risk(d):
     v = (p * (1 - p) / d["n_t"] / fu ** 2 * 1e4).values
     null = rma(y, v, np.ones((len(y), 1)), ["intercept"])
     rows = []
+    # With a subset of trials, secondary prevention can be the same in all of them: that model cannot be fitted.
+    sec_varies = np.ptp(d["secondary"].values.astype(float)) > 0
     for n, _ in MARKERS:
         R = d[f"residual_{n}"].values / 10
         one = np.ones_like(R)
-        for model, X in (("Residual alone", np.column_stack([one, R])),
-                         ("Residual + secondary prevention", np.column_stack([one, R, d["secondary"].values]))):
+        models = [("Residual alone", np.column_stack([one, R]))]
+        if sec_varies:
+            models.append(("Residual + secondary prevention", np.column_stack([one, R, d["secondary"].values])))
+        for model, X in models:
             f = rma(y, v, X, ["intercept", "residual"] + (["secondary"] if X.shape[1] == 3 else []))
             row = {"Marker": n, "Model": model, "Residual slope (%/yr per 10 mg/dL)": f["b"][1],
                    "95% CI": f"{f['ci_low'][1]:.2f} to {f['ci_high'][1]:.2f}", "p (Residual)": f["p"][1]}
@@ -563,7 +569,8 @@ def run_all(df, n_boot=100, progress=None, lasso_cache=None, labels=None):
     rr = residual_risk(d)
     psd = percent_per_sd(d, fits)
     missing_time = [t for t, ok in zip(d["trial"], np.isfinite(d[TIME_COLUMNS].to_numpy(float)).all(axis=1)) if not ok]
-    if missing_time:
+    # The Time model has 4 coefficients and is refitted leaving one trial out, so it needs at least 6 trials.
+    if missing_time or len(d) < MIN_TIME_TRIALS:
         tp_res, tp_trials, tp_points, tp_curves = None, None, None, None
     else:
         tp_res, tp_trials, tp_points, tp_curves = time_pattern(d)
